@@ -4106,12 +4106,23 @@ mod tests {
 
     #[test]
     fn ecn_stats_adds_each_codepoint_without_overflow() {
-        let left = stats::EcnStats { ect0: u64::MAX, ect1: 2, ce: 3 };
-        let right = stats::EcnStats { ect0: 1, ect1: 4, ce: 5 };
-        assert_eq!(left.saturating_add(right), stats::EcnStats {
+        let left = stats::EcnStats {
             ect0: u64::MAX,
-            ect1: 6,
-            ce: 8,
-        });
+            ect1: 2,
+            ce: 3,
+        };
+        let right = stats::EcnStats {
+            ect0: 1,
+            ect1: 4,
+            ce: 5,
+        };
+        assert_eq!(
+            left.saturating_add(right),
+            stats::EcnStats {
+                ect0: u64::MAX,
+                ect1: 6,
+                ce: 8,
+            }
+        );
     }
 }
