@@ -348,6 +348,10 @@ impl<'a> SendStream<'a> {
             .map(get_or_insert_send(max_send_data))
             .ok_or(ClosedStream { _private: () })?;
 
+        if stream.queued && stream.priority != priority {
+            let written = stream.pending.offset();
+            stream.old_priority_end.get_or_insert(written);
+        }
         stream.priority = priority;
         Ok(())
     }

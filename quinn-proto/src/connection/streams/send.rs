@@ -9,6 +9,9 @@ pub(super) struct Send {
     pub(super) state: SendState,
     pub(super) pending: SendBuffer,
     pub(super) priority: i32,
+    /// Where the data ended when the priority changed, if the stream was `queued` then. Its next frame still goes out at the old
+    /// priority and must not go further than this.
+    pub(super) old_priority_end: Option<u64>,
     /// Whether a frame containing a FIN bit must be transmitted, even if we don't have any new data
     pub(super) fin_pending: bool,
     /// Whether this stream waits for its turn in the `PendingStreamsQueue`
@@ -26,6 +29,7 @@ impl Send {
             state: SendState::Ready,
             pending: SendBuffer::new(),
             priority: 0,
+            old_priority_end: None,
             fin_pending: false,
             queued: false,
             connection_blocked: false,

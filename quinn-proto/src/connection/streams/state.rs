@@ -566,8 +566,10 @@ impl StreamsState {
                 None => continue,
             };
 
+            let mut old_priority_end = None;
             if its_turn {
                 stream.queued = false;
+                old_priority_end = stream.old_priority_end.take();
             }
 
             // Reset streams aren't removed from the pending list and still exist while the peer
@@ -580,7 +582,10 @@ impl StreamsState {
             // Now that we know the `StreamId`, we can better account for how many bytes
             // are required to encode it.
             let max_buf_size = max_buf_size - buf.len() - 1 - VarInt::size(id.into());
-            let (offsets, encode_length) = stream.pending.poll_transmit(max_buf_size);
+            let (offsets, encode_length) = match old_priority_end {
+                Some(end) => stream.pending.poll_transmit_until(max_buf_size, end),
+                None => stream.pending.poll_transmit(max_buf_size),
+            };
             let fin = offsets.end == stream.pending.offset()
                 && matches!(stream.state, SendState::DataSent { .. });
             if fin {
@@ -592,8 +597,9 @@ impl StreamsState {
                 // Fairness with other streams is achieved by implementing round-robin scheduling,
                 // so that the other streams will have a chance to write data
                 // before we touch this stream again.
-                // Without fairness a stream goes on once its turn has come. A lost start that went ahead was not its turn.
-                if fair || !its_turn {
+                // Without fairness a stream goes on once its turn has come, at the same priority. A lost start that went ahead
+                // was not its turn.
+                if fair || !its_turn || old_priority_end.is_some() {
                     self.pending.push_pending(id, stream);
                 } else {
                     self.pending.reinsert_pending(id, stream);
@@ -1661,6 +1667,60 @@ mod tests {
 
         assert!(!server.can_send_stream_data());
         assert_eq!(server.pending.len(), 0);
+    }
+
+    /// Data written after a change of the priority doesn't go out in the frame that still waits at the old one
+    #[test]
+    fn priority_change_splits_data() {
+        for fair in [true, false] {
+            let mut server = make(Side::Server);
+            server.set_params(&TransportParameters {
+                initial_max_streams_bidi: 2u32.into(),
+                initial_max_data: 1000u32.into(),
+                initial_max_stream_data_bidi_remote: 1000u32.into(),
+                ..TransportParameters::default()
+            });
+
+            let (mut pending, state) = (Retransmits::default(), ConnState::Established);
+            let mut streams = Streams {
+                state: &mut server,
+                conn_state: &state,
+            };
+            let id_low = streams.open(Dir::Bi).unwrap();
+            let id_mid = streams.open(Dir::Bi).unwrap();
+
+            let mut low = SendStream {
+                id: id_low,
+                state: &mut server,
+                pending: &mut pending,
+                conn_state: &state,
+            };
+            low.set_priority(1).unwrap();
+            low.write(b"head").unwrap();
+            low.set_priority(0).unwrap();
+            low.set_priority(-1).unwrap();
+            low.write(&[0; 50]).unwrap();
+            let mut mid = SendStream {
+                id: id_mid,
+                state: &mut server,
+                pending: &mut pending,
+                conn_state: &state,
+            };
+            mid.write(&[0; 50]).unwrap();
+
+            let mut buf = Vec::with_capacity(1000);
+            let frames = server.write_stream_frames(&mut buf, 1000, fair);
+            let sent: Vec<_> = frames
+                .into_iter()
+                .map(|frame| (frame.id, frame.offsets))
+                .collect();
+            assert_eq!(
+                sent,
+                [(id_low, 0..4), (id_mid, 0..50), (id_low, 4..54)],
+                "fair {fair}"
+            );
+            assert_eq!(server.pending.len(), 0);
+        }
     }
 
     #[test]
