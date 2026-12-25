@@ -11,13 +11,13 @@ pub(super) struct Send {
     pub(super) state: SendState,
     pub(super) pending: SendBuffer,
     pub(super) priority: i32,
-    /// Changes of the priority since the stream was `queued`: where the data ended then, and the new priority. The next frame still
-    /// goes out at the priority before the first of them and must not go further than its end.
+    /// Lower priorities set since the stream was `queued`, each with the offset where its data starts. The next frame goes out at
+    /// the priority the stream waits at, so it must not go past the first of these offsets.
     pub(super) priority_changes: VecDeque<(u64, i32)>,
     /// Whether a frame containing a FIN bit must be transmitted, even if we don't have any new data
     pub(super) fin_pending: bool,
-    /// Whether this stream waits for its turn in the `PendingStreamsQueue`
-    pub(super) queued: bool,
+    /// The priority at which this stream waits for its turn in the `PendingStreamsQueue`, if it does
+    pub(super) queued: Option<i32>,
     /// Whether this stream is in the `connection_blocked` list of `Streams`
     pub(super) connection_blocked: bool,
     /// The reason the peer wants us to stop, if `STOP_SENDING` was received
@@ -33,7 +33,7 @@ impl Send {
             priority: 0,
             priority_changes: VecDeque::new(),
             fin_pending: false,
-            queued: false,
+            queued: None,
             connection_blocked: false,
             stop_reason: None,
         })

@@ -568,7 +568,7 @@ impl StreamsState {
 
             let mut priority_change = None;
             if its_turn {
-                stream.queued = false;
+                stream.queued = None;
                 priority_change = stream.priority_changes.pop_front();
             }
 
@@ -592,19 +592,24 @@ impl StreamsState {
                 stream.fin_pending = false;
             }
 
-            if !stream.queued && stream.is_pending() {
+            if stream.queued.is_none() && stream.is_pending() {
                 // If the stream still has pending data, reinsert it, possibly with an updated priority value
                 // Fairness with other streams is achieved by implementing round-robin scheduling,
                 // so that the other streams will have a chance to write data
                 // before we touch this stream again.
                 // Without fairness a stream goes on once its turn has come, at the same priority. A lost start that went ahead
                 // was not its turn.
-                if let Some((_, priority)) = priority_change {
-                    self.pending.push_pending_at(id, stream, priority);
-                } else if fair || !its_turn {
-                    self.pending.push_pending(id, stream);
-                } else {
-                    self.pending.reinsert_pending(id, stream);
+                match priority_change {
+                    Some((end, priority)) if offsets.end == end => {
+                        self.pending.push_pending_at(id, stream, priority)
+                    }
+                    // Only one frame goes out at the old priority. The rest of that data takes the latest one
+                    Some(_) => {
+                        stream.priority_changes.clear();
+                        self.pending.push_pending(id, stream);
+                    }
+                    None if fair || !its_turn => self.pending.push_pending(id, stream),
+                    None => self.pending.reinsert_pending(id, stream),
                 }
             }
 
@@ -1004,6 +1009,7 @@ mod tests {
         connection::State as ConnState, connection::Streams,
     };
     use bytes::Bytes;
+    use std::ops::Range;
 
     fn make(side: Side) -> StreamsState {
         StreamsState::new(
@@ -1671,119 +1677,98 @@ mod tests {
         assert_eq!(server.pending.len(), 0);
     }
 
-    /// Data written after a change of the priority doesn't go out in the frame that still waits at the old one
-    #[test]
-    fn priority_change_splits_data() {
-        for fair in [true, false] {
-            let mut server = make(Side::Server);
-            server.set_params(&TransportParameters {
-                initial_max_streams_bidi: 2u32.into(),
-                initial_max_data: 1000u32.into(),
-                initial_max_stream_data_bidi_remote: 1000u32.into(),
-                ..TransportParameters::default()
-            });
-
-            let (mut pending, state) = (Retransmits::default(), ConnState::Established);
+    /// A server that may send on two streams, and those streams. Each is written to as given: that many bytes at that priority
+    fn two_streams(writes: [&[(i32, usize)]; 2]) -> (StreamsState, [StreamId; 2]) {
+        let mut server = make(Side::Server);
+        server.set_params(&TransportParameters {
+            initial_max_streams_uni: 2u32.into(),
+            initial_max_data: 1000u32.into(),
+            initial_max_stream_data_uni: 1000u32.into(),
+            ..TransportParameters::default()
+        });
+        let (mut pending, conn_state) = (Retransmits::default(), ConnState::Established);
+        let ids = writes.map(|writes| {
             let mut streams = Streams {
                 state: &mut server,
-                conn_state: &state,
+                conn_state: &conn_state,
             };
-            let id_low = streams.open(Dir::Bi).unwrap();
-            let id_mid = streams.open(Dir::Bi).unwrap();
-
-            let mut low = SendStream {
-                id: id_low,
+            let id = streams.open(Dir::Uni).unwrap();
+            let mut stream = SendStream {
+                id,
                 state: &mut server,
                 pending: &mut pending,
-                conn_state: &state,
+                conn_state: &conn_state,
             };
-            low.set_priority(1).unwrap();
-            low.write(b"head").unwrap();
-            low.set_priority(0).unwrap();
-            low.set_priority(-1).unwrap();
-            low.write(&[0; 50]).unwrap();
-            let mut mid = SendStream {
-                id: id_mid,
-                state: &mut server,
-                pending: &mut pending,
-                conn_state: &state,
-            };
-            mid.write(&[0; 50]).unwrap();
+            for &(priority, len) in writes {
+                stream.set_priority(priority).unwrap();
+                if len > 0 {
+                    assert_eq!(stream.write(&vec![0; len]).unwrap(), len);
+                }
+            }
+            id
+        });
+        (server, ids)
+    }
 
-            let mut buf = Vec::with_capacity(1000);
-            let frames = server.write_stream_frames(&mut buf, 1000, fair);
-            let sent: Vec<_> = frames
-                .into_iter()
-                .map(|frame| (frame.id, frame.offsets))
-                .collect();
-            assert_eq!(
-                sent,
-                [(id_low, 0..4), (id_mid, 0..50), (id_low, 4..54)],
-                "fair {fair}"
-            );
-            assert_eq!(server.pending.len(), 0);
+    /// Data written at a lower priority doesn't go out in a frame that waits at a higher one
+    #[test]
+    fn priority_changes() {
+        // What the two streams write, and the frames that must go out: which stream, which bytes
+        type Case = ([&'static [(i32, usize)]; 2], &'static [(usize, Range<u64>)]);
+        let cases: [Case; 5] = [
+            (
+                [&[(1, 4), (0, 0), (-1, 50)], &[(0, 50)]],
+                &[(0, 0..4), (1, 0..50), (0, 4..54)],
+            ),
+            // Several changes in a row
+            (
+                [&[(i32::MAX, 2), (0, 0), (10, 8), (1, 50)], &[(5, 50)]],
+                &[(0, 0..2), (0, 2..10), (1, 0..50), (0, 10..60)],
+            ),
+            // Taken back before anything was written
+            (
+                [&[(0, 50), (1, 0), (0, 10)], &[(0, 50)]],
+                &[(0, 0..60), (1, 0..50)],
+            ),
+            // Raised again: that counts for all the data that waits
+            (
+                [&[(5, 100), (0, 100), (3, 10)], &[(2, 50)]],
+                &[(0, 0..100), (0, 100..210), (1, 0..50)],
+            ),
+            (
+                [&[(10, 100), (0, 1), (10, 1)], &[(5, 50)]],
+                &[(0, 0..102), (1, 0..50)],
+            ),
+        ];
+        for (writes, expected) in cases {
+            for fair in [true, false] {
+                let (mut server, ids) = two_streams(writes);
+                let frames = server.write_stream_frames(&mut Vec::with_capacity(1000), 1000, fair);
+                let sent: Vec<_> = frames.into_iter().map(|x| (x.id, x.offsets)).collect();
+                let expected: Vec<_> = expected
+                    .iter()
+                    .map(|(stream, offsets)| (ids[*stream], offsets.clone()))
+                    .collect();
+                assert_eq!(sent, expected, "{writes:?}, fair {fair}");
+                assert_eq!(server.pending.len(), 0);
+            }
         }
     }
 
-    /// Data goes out at the priority it was written at, also after several changes in a row
+    /// If the frame at the old priority is too short for the data before the change, the rest goes out at the latest one
     #[test]
-    fn priority_changes_apply_in_order() {
+    fn priority_changes_not_reached() {
         for fair in [true, false] {
-            let mut server = make(Side::Server);
-            server.set_params(&TransportParameters {
-                initial_max_streams_bidi: 2u32.into(),
-                initial_max_data: 1000u32.into(),
-                initial_max_stream_data_bidi_remote: 1000u32.into(),
-                ..TransportParameters::default()
-            });
-
-            let (mut pending, state) = (Retransmits::default(), ConnState::Established);
-            let mut streams = Streams {
-                state: &mut server,
-                conn_state: &state,
-            };
-            let id_mid = streams.open(Dir::Bi).unwrap();
-            let id_low = streams.open(Dir::Bi).unwrap();
-
-            let mut mid = SendStream {
-                id: id_mid,
-                state: &mut server,
-                pending: &mut pending,
-                conn_state: &state,
-            };
-            mid.set_priority(5).unwrap();
-            mid.write(&[0; 50]).unwrap();
-            let mut low = SendStream {
-                id: id_low,
-                state: &mut server,
-                pending: &mut pending,
-                conn_state: &state,
-            };
-            low.set_priority(i32::MAX).unwrap();
-            low.write(&[0; 2]).unwrap();
-            low.set_priority(0).unwrap();
-            low.set_priority(10).unwrap();
-            low.write(&[0; 8]).unwrap();
-            low.set_priority(1).unwrap();
-            low.write(&[0; 50]).unwrap();
-
-            let mut buf = Vec::with_capacity(1000);
-            let frames = server.write_stream_frames(&mut buf, 1000, fair);
-            let sent: Vec<_> = frames
-                .into_iter()
-                .map(|frame| (frame.id, frame.offsets))
-                .collect();
+            let (mut server, [low, mid]) = two_streams([&[(10, 200), (4, 1), (1, 1)], &[(3, 50)]]);
+            let first = server.write_stream_frames(&mut Vec::with_capacity(1000), 40, fair);
+            assert_eq!((first.len(), first[0].id), (1, low));
+            let frames = server.write_stream_frames(&mut Vec::with_capacity(1000), 1000, fair);
+            let sent: Vec<_> = frames.into_iter().map(|x| (x.id, x.offsets)).collect();
             assert_eq!(
                 sent,
-                [
-                    (id_low, 0..2),
-                    (id_low, 2..10),
-                    (id_mid, 0..50),
-                    (id_low, 10..60)
-                ],
+                [(mid, 0..50), (low, first[0].offsets.end..202)],
                 "fair {fair}"
             );
-            assert_eq!(server.pending.len(), 0);
         }
     }
 
