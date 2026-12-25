@@ -348,6 +348,21 @@ impl<'a> SendStream<'a> {
             .map(get_or_insert_send(max_send_data))
             .ok_or(ClosedStream { _private: () })?;
 
+        if let Some(waits_at) = stream.queued {
+            let changes = &mut stream.priority_changes;
+            let mut start = stream.pending.offset();
+            // A higher priority also counts for data that was written at a lower one before
+            while let Some(&(offset, last)) = changes.back() {
+                if last > priority && offset != start {
+                    break;
+                }
+                start = offset;
+                changes.pop_back();
+            }
+            if priority < changes.back().map_or(waits_at, |&(_, last)| last) {
+                changes.push_back((start, priority));
+            }
+        }
         stream.priority = priority;
         Ok(())
     }
@@ -395,7 +410,7 @@ impl PendingStreamsQueue {
     fn reinsert_pending(&mut self, id: StreamId, stream: &mut Send) {
         assert!(self.next.is_none());
 
-        stream.queued = true;
+        stream.queued = Some(stream.priority);
         self.next = Some(PendingStream {
             priority: stream.priority,
             recency: self.recency, // the value here doesn't really matter
@@ -405,10 +420,15 @@ impl PendingStreamsQueue {
 
     /// Push a pending stream, queued after any already-queued streams for its priority. One that waits already keeps its place
     fn push_pending(&mut self, id: StreamId, stream: &mut Send) {
-        if stream.queued {
+        self.push_pending_at(id, stream, stream.priority);
+    }
+
+    /// Like [`Self::push_pending`], but at the given priority instead of the stream's latest
+    fn push_pending_at(&mut self, id: StreamId, stream: &mut Send, priority: i32) {
+        if stream.queued.is_some() {
             return;
         }
-        stream.queued = true;
+        stream.queued = Some(priority);
 
         // Note that in the case where fairness is disabled, if we have a reinserted stream we don't
         // bump it even if priority > next.priority. In order to minimize fragmentation we
@@ -420,7 +440,7 @@ impl PendingStreamsQueue {
         // as in that case they are removed from the `BinaryHeap`, handled, and then immediately reinserted.
         self.recency -= 1;
         self.streams.push(PendingStream {
-            priority: stream.priority,
+            priority,
             recency: self.recency,
             id,
         });
