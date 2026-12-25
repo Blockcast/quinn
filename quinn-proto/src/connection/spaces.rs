@@ -48,6 +48,8 @@ pub(super) struct PacketSpace {
     /// distinguishing between ECN bleaching and counts having been updated by a near-simultaneous
     /// ACK already processed in another space.
     pub(super) ecn_feedback: frame::EcnCounts,
+    /// Highest counts ever accepted into `ecn_feedback`, for stats that must not decrease
+    pub(super) ecn_feedback_peak: frame::EcnCounts,
 
     /// Incoming cryptographic handshake stream
     pub(super) crypto_stream: Assembler,
@@ -86,6 +88,7 @@ impl PacketSpace {
             sent_packets: BTreeMap::new(),
             ecn_counters: frame::EcnCounts::ZERO,
             ecn_feedback: frame::EcnCounts::ZERO,
+            ecn_feedback_peak: frame::EcnCounts::ZERO,
 
             crypto_stream: Assembler::new(),
             crypto_offset: 0,
@@ -200,6 +203,10 @@ impl PacketSpace {
         // to count CE packets as CE or ECT0. Recording them as CE is more consistent and keeps the
         // congestion check obvious.
         self.ecn_feedback = ecn;
+        let peak = &mut self.ecn_feedback_peak;
+        peak.ect0 = peak.ect0.max(ecn.ect0);
+        peak.ect1 = peak.ect1.max(ecn.ect1);
+        peak.ce = peak.ce.max(ecn.ce);
         Ok(ce_increase != 0)
     }
 

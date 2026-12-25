@@ -2670,6 +2670,33 @@ fn out_of_order_ack_eliciting_packet_triggers_ack() {
 }
 
 #[test]
+fn ecn_feedback_stats_do_not_decrease_when_verification_fails() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, _) = pair.connect();
+    pair.drive();
+
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive();
+    let before = pair.client_conn_mut(client_ch).stats().path.ecn_feedback;
+    assert!(before.ect0 > 0);
+    assert!(pair.client_conn_mut(client_ch).using_ecn());
+
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive_client();
+    for (_, ecn, _) in &mut pair.server.inbound {
+        *ecn = None; // bleached on the path
+    }
+    pair.drive();
+
+    assert!(!pair.client_conn_mut(client_ch).using_ecn());
+    assert_eq!(
+        pair.client_conn_mut(client_ch).stats().path.ecn_feedback,
+        before
+    );
+}
+
+#[test]
 fn single_ack_eliciting_packet_with_ce_bit_triggers_immediate_ack() {
     let _guard = subscribe();
     let mut pair = Pair::default_with_deterministic_pns();

@@ -1265,12 +1265,12 @@ impl Connection {
         stats.path.rtt = self.path.rtt.get();
         stats.path.cwnd = self.path.congestion.window();
         stats.path.current_mtu = self.path.mtud.current_mtu();
-        stats.path.ecn_feedback = self
-            .spaces
-            .iter()
-            .fold(stats::EcnStats::default(), |total, space| {
-                total.saturating_add(stats::EcnStats::from_counts(space.ecn_feedback))
-            });
+        stats.path.ecn_feedback =
+            self.spaces
+                .iter()
+                .fold(stats::EcnStats::default(), |total, space| {
+                    total.saturating_add(stats::EcnStats::from_counts(space.ecn_feedback_peak))
+                });
         stats.path.ecn_received = self
             .spaces
             .iter()

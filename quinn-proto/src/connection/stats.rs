@@ -186,6 +186,8 @@ pub struct PathStats {
     /// Largest UDP payload size the path currently supports
     pub current_mtu: u16,
     /// ECN counters reported by the peer for packets sent on this path.
+    ///
+    /// Only counts that passed ECN verification are included, and they never decrease.
     pub ecn_feedback: EcnStats,
     /// ECN counters observed on packets received from the peer.
     pub ecn_received: EcnStats,
