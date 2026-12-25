@@ -350,7 +350,11 @@ impl<'a> SendStream<'a> {
 
         if stream.queued && stream.priority != priority {
             let written = stream.pending.offset();
-            stream.old_priority_end.get_or_insert(written);
+            match stream.priority_changes.back_mut() {
+                // Nothing was written at the last one
+                Some((end, last)) if *end == written => *last = priority,
+                _ => stream.priority_changes.push_back((written, priority)),
+            }
         }
         stream.priority = priority;
         Ok(())
@@ -409,6 +413,11 @@ impl PendingStreamsQueue {
 
     /// Push a pending stream, queued after any already-queued streams for its priority. One that waits already keeps its place
     fn push_pending(&mut self, id: StreamId, stream: &mut Send) {
+        self.push_pending_at(id, stream, stream.priority);
+    }
+
+    /// Like [`Self::push_pending`], but at the given priority instead of the stream's latest
+    fn push_pending_at(&mut self, id: StreamId, stream: &mut Send, priority: i32) {
         if stream.queued {
             return;
         }
@@ -424,7 +433,7 @@ impl PendingStreamsQueue {
         // as in that case they are removed from the `BinaryHeap`, handled, and then immediately reinserted.
         self.recency -= 1;
         self.streams.push(PendingStream {
-            priority: stream.priority,
+            priority,
             recency: self.recency,
             id,
         });

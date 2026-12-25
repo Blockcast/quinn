@@ -566,10 +566,10 @@ impl StreamsState {
                 None => continue,
             };
 
-            let mut old_priority_end = None;
+            let mut priority_change = None;
             if its_turn {
                 stream.queued = false;
-                old_priority_end = stream.old_priority_end.take();
+                priority_change = stream.priority_changes.pop_front();
             }
 
             // Reset streams aren't removed from the pending list and still exist while the peer
@@ -582,8 +582,8 @@ impl StreamsState {
             // Now that we know the `StreamId`, we can better account for how many bytes
             // are required to encode it.
             let max_buf_size = max_buf_size - buf.len() - 1 - VarInt::size(id.into());
-            let (offsets, encode_length) = match old_priority_end {
-                Some(end) => stream.pending.poll_transmit_until(max_buf_size, end),
+            let (offsets, encode_length) = match priority_change {
+                Some((end, _)) => stream.pending.poll_transmit_until(max_buf_size, end),
                 None => stream.pending.poll_transmit(max_buf_size),
             };
             let fin = offsets.end == stream.pending.offset()
@@ -599,7 +599,9 @@ impl StreamsState {
                 // before we touch this stream again.
                 // Without fairness a stream goes on once its turn has come, at the same priority. A lost start that went ahead
                 // was not its turn.
-                if fair || !its_turn || old_priority_end.is_some() {
+                if let Some((_, priority)) = priority_change {
+                    self.pending.push_pending_at(id, stream, priority);
+                } else if fair || !its_turn {
                     self.pending.push_pending(id, stream);
                 } else {
                     self.pending.reinsert_pending(id, stream);
@@ -1717,6 +1719,68 @@ mod tests {
             assert_eq!(
                 sent,
                 [(id_low, 0..4), (id_mid, 0..50), (id_low, 4..54)],
+                "fair {fair}"
+            );
+            assert_eq!(server.pending.len(), 0);
+        }
+    }
+
+    /// Data goes out at the priority it was written at, also after several changes in a row
+    #[test]
+    fn priority_changes_apply_in_order() {
+        for fair in [true, false] {
+            let mut server = make(Side::Server);
+            server.set_params(&TransportParameters {
+                initial_max_streams_bidi: 2u32.into(),
+                initial_max_data: 1000u32.into(),
+                initial_max_stream_data_bidi_remote: 1000u32.into(),
+                ..TransportParameters::default()
+            });
+
+            let (mut pending, state) = (Retransmits::default(), ConnState::Established);
+            let mut streams = Streams {
+                state: &mut server,
+                conn_state: &state,
+            };
+            let id_mid = streams.open(Dir::Bi).unwrap();
+            let id_low = streams.open(Dir::Bi).unwrap();
+
+            let mut mid = SendStream {
+                id: id_mid,
+                state: &mut server,
+                pending: &mut pending,
+                conn_state: &state,
+            };
+            mid.set_priority(5).unwrap();
+            mid.write(&[0; 50]).unwrap();
+            let mut low = SendStream {
+                id: id_low,
+                state: &mut server,
+                pending: &mut pending,
+                conn_state: &state,
+            };
+            low.set_priority(i32::MAX).unwrap();
+            low.write(&[0; 2]).unwrap();
+            low.set_priority(0).unwrap();
+            low.set_priority(10).unwrap();
+            low.write(&[0; 8]).unwrap();
+            low.set_priority(1).unwrap();
+            low.write(&[0; 50]).unwrap();
+
+            let mut buf = Vec::with_capacity(1000);
+            let frames = server.write_stream_frames(&mut buf, 1000, fair);
+            let sent: Vec<_> = frames
+                .into_iter()
+                .map(|frame| (frame.id, frame.offsets))
+                .collect();
+            assert_eq!(
+                sent,
+                [
+                    (id_low, 0..2),
+                    (id_low, 2..10),
+                    (id_mid, 0..50),
+                    (id_low, 10..60)
+                ],
                 "fair {fair}"
             );
             assert_eq!(server.pending.len(), 0);

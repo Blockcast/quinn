@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use bytes::Bytes;
 use thiserror::Error;
 
@@ -9,9 +11,9 @@ pub(super) struct Send {
     pub(super) state: SendState,
     pub(super) pending: SendBuffer,
     pub(super) priority: i32,
-    /// Where the data ended when the priority changed, if the stream was `queued` then. Its next frame still goes out at the old
-    /// priority and must not go further than this.
-    pub(super) old_priority_end: Option<u64>,
+    /// Changes of the priority since the stream was `queued`: where the data ended then, and the new priority. The next frame still
+    /// goes out at the priority before the first of them and must not go further than its end.
+    pub(super) priority_changes: VecDeque<(u64, i32)>,
     /// Whether a frame containing a FIN bit must be transmitted, even if we don't have any new data
     pub(super) fin_pending: bool,
     /// Whether this stream waits for its turn in the `PendingStreamsQueue`
@@ -29,7 +31,7 @@ impl Send {
             state: SendState::Ready,
             pending: SendBuffer::new(),
             priority: 0,
-            old_priority_end: None,
+            priority_changes: VecDeque::new(),
             fin_pending: false,
             queued: false,
             connection_blocked: false,
