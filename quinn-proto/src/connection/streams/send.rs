@@ -11,6 +11,8 @@ pub(super) struct Send {
     pub(super) priority: i32,
     /// Whether a frame containing a FIN bit must be transmitted, even if we don't have any new data
     pub(super) fin_pending: bool,
+    /// Whether this stream waits for its turn in the `PendingStreamsQueue`
+    pub(super) queued: bool,
     /// Whether this stream is in the `connection_blocked` list of `Streams`
     pub(super) connection_blocked: bool,
     /// The reason the peer wants us to stop, if `STOP_SENDING` was received
@@ -25,6 +27,7 @@ impl Send {
             pending: SendBuffer::new(),
             priority: 0,
             fin_pending: false,
+            queued: false,
             connection_blocked: false,
             stop_reason: None,
         })
