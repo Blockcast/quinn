@@ -1,5 +1,5 @@
 use std::{
-    collections::{BinaryHeap, hash_map},
+    collections::{BinaryHeap, VecDeque, hash_map},
     io,
 };
 
@@ -269,7 +269,7 @@ impl<'a> SendStream<'a> {
         self.state.unacked_data += written.bytes as u64;
         trace!(stream = %self.id, "wrote {} bytes", written.bytes);
         if !was_pending {
-            self.state.pending.push_pending(self.id, stream.priority);
+            self.state.pending.push_pending(self.id, stream);
         }
         Ok(written)
     }
@@ -300,7 +300,7 @@ impl<'a> SendStream<'a> {
         let was_pending = stream.is_pending();
         stream.finish()?;
         if !was_pending {
-            self.state.pending.push_pending(self.id, stream.priority);
+            self.state.pending.push_pending(self.id, stream);
         }
 
         Ok(())
@@ -376,6 +376,9 @@ struct PendingStreamsQueue {
     /// A monotonically decreasing counter, used to implement round-robin scheduling for streams of the same priority.
     /// Underflowing is not a practical concern, as it is initialized to u64::MAX and only decremented by 1 in `push_pending`
     recency: u64,
+    /// Streams whose first bytes were lost, in the order of the losses. Each gets one frame ahead of all others. The same stream
+    /// may also wait for its turn in `streams` or `next`, see `Send::queued`.
+    lost_starts: VecDeque<StreamId>,
 }
 
 impl PendingStreamsQueue {
@@ -384,22 +387,29 @@ impl PendingStreamsQueue {
             streams: BinaryHeap::new(),
             next: None,
             recency: u64::MAX,
+            lost_starts: VecDeque::new(),
         }
     }
 
     /// Reinsert a stream that was pending and still contains unsent data.
-    fn reinsert_pending(&mut self, id: StreamId, priority: i32) {
+    fn reinsert_pending(&mut self, id: StreamId, stream: &mut Send) {
         assert!(self.next.is_none());
 
+        stream.queued = true;
         self.next = Some(PendingStream {
-            priority,
+            priority: stream.priority,
             recency: self.recency, // the value here doesn't really matter
             id,
         });
     }
 
-    /// Push a pending stream ID with the given priority, queued after any already-queued streams for the priority
-    fn push_pending(&mut self, id: StreamId, priority: i32) {
+    /// Push a pending stream, queued after any already-queued streams for its priority. One that waits already keeps its place
+    fn push_pending(&mut self, id: StreamId, stream: &mut Send) {
+        if stream.queued {
+            return;
+        }
+        stream.queued = true;
+
         // Note that in the case where fairness is disabled, if we have a reinserted stream we don't
         // bump it even if priority > next.priority. In order to minimize fragmentation we
         // always try to complete a stream once part of it has been written.
@@ -410,28 +420,36 @@ impl PendingStreamsQueue {
         // as in that case they are removed from the `BinaryHeap`, handled, and then immediately reinserted.
         self.recency -= 1;
         self.streams.push(PendingStream {
-            priority,
+            priority: stream.priority,
             recency: self.recency,
             id,
         });
     }
 
-    fn pop(&mut self) -> Option<PendingStream> {
-        self.next.take().or_else(|| self.streams.pop())
+    /// The next stream to write, and whether it is its turn. If not, its lost first bytes go ahead of all others
+    fn pop(&mut self) -> Option<(StreamId, bool)> {
+        if let Some(id) = self.lost_starts.pop_front() {
+            return Some((id, false));
+        }
+        let stream = self.next.take().or_else(|| self.streams.pop())?;
+        Some((stream.id, true))
     }
 
     fn clear(&mut self) {
         self.next = None;
         self.streams.clear();
+        self.lost_starts.clear();
     }
 
-    fn iter(&self) -> impl Iterator<Item = &PendingStream> {
-        self.next.iter().chain(self.streams.iter())
+    fn ids(&self) -> impl Iterator<Item = StreamId> + '_ {
+        let queued = self.next.iter().chain(self.streams.iter());
+        let lost_starts = self.lost_starts.iter().copied();
+        lost_starts.chain(queued.map(|stream| stream.id))
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.streams.len() + self.next.is_some() as usize
+        self.ids().count()
     }
 }
 

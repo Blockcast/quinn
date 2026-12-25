@@ -392,9 +392,9 @@ impl StreamsState {
     /// Whether any stream data is queued, regardless of control frames
     pub(crate) fn can_send_stream_data(&self) -> bool {
         // Reset streams may linger in the pending stream list, but will never produce stream frames
-        self.pending.iter().any(|stream| {
+        self.pending.ids().any(|id| {
             self.send
-                .get(&stream.id)
+                .get(&id)
                 .and_then(|s| s.as_ref())
                 .is_some_and(|s| !s.is_reset())
         })
@@ -556,17 +556,19 @@ impl StreamsState {
 
             // Pop the stream of the highest priority that currently has pending data
             // If the stream still has some pending data left after writing, it will be reinserted, otherwise not
-            let Some(stream) = self.pending.pop() else {
+            let Some((id, its_turn)) = self.pending.pop() else {
                 break;
             };
-
-            let id = stream.id;
 
             let stream = match self.send.get_mut(&id).and_then(|s| s.as_mut()) {
                 Some(s) => s,
                 // Stream was reset with pending data and the reset was acknowledged
                 None => continue,
             };
+
+            if its_turn {
+                stream.queued = false;
+            }
 
             // Reset streams aren't removed from the pending list and still exist while the peer
             // hasn't acknowledged the reset, but should not generate STREAM frames, so we need to
@@ -585,15 +587,16 @@ impl StreamsState {
                 stream.fin_pending = false;
             }
 
-            if stream.is_pending() {
+            if !stream.queued && stream.is_pending() {
                 // If the stream still has pending data, reinsert it, possibly with an updated priority value
                 // Fairness with other streams is achieved by implementing round-robin scheduling,
                 // so that the other streams will have a chance to write data
                 // before we touch this stream again.
-                if fair {
-                    self.pending.push_pending(id, stream.priority);
+                // Without fairness a stream goes on once its turn has come. A lost start that went ahead was not its turn.
+                if fair || !its_turn {
+                    self.pending.push_pending(id, stream);
                 } else {
-                    self.pending.reinsert_pending(id, stream.priority);
+                    self.pending.reinsert_pending(id, stream);
                 }
             }
 
@@ -673,8 +676,12 @@ impl StreamsState {
             None => return,
             Some(x) => x,
         };
-        if !stream.is_pending() {
-            self.pending.push_pending(frame.id, stream.priority);
+        if frame.offsets.start == 0 {
+            // The first bytes say what the stream is, and a peer may wait for them before it takes the streams after it.
+            // Behind data of a higher priority they could take seconds. The rest of the stream keeps its priority.
+            self.pending.lost_starts.push_back(frame.id);
+        } else if !stream.is_pending() {
+            self.pending.push_pending(frame.id, stream);
         }
         stream.fin_pending |= frame.fin;
         stream.pending.retransmit(frame.offsets);
@@ -694,7 +701,7 @@ impl StreamsState {
                     continue;
                 }
                 if !stream.is_pending() {
-                    self.pending.push_pending(id, stream.priority);
+                    self.pending.push_pending(id, stream);
                 }
                 stream.pending.retransmit_all_for_0rtt();
             }
@@ -1393,6 +1400,200 @@ mod tests {
 
         assert!(!server.can_send_stream_data());
         assert_eq!(server.pending.len(), 0);
+    }
+
+    /// The first bytes of a stream say what it is, and a peer may wait for them before it takes the streams after it. When
+    /// they are lost they go out again ahead of everything, and the rest of the stream keeps its place.
+    #[test]
+    fn lost_stream_start_goes_first() {
+        for (fair, more_to_send) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut server = make(Side::Server);
+            server.set_params(&TransportParameters {
+                initial_max_streams_bidi: 3u32.into(),
+                initial_max_data: 1000u32.into(),
+                initial_max_stream_data_bidi_remote: 1000u32.into(),
+                ..TransportParameters::default()
+            });
+
+            let (mut pending, state) = (Retransmits::default(), ConnState::Established);
+            let mut streams = Streams {
+                state: &mut server,
+                conn_state: &state,
+            };
+            let id_low = streams.open(Dir::Bi).unwrap();
+            let id_high = streams.open(Dir::Bi).unwrap();
+
+            let mut low = SendStream {
+                id: id_low,
+                state: &mut server,
+                pending: &mut pending,
+                conn_state: &state,
+            };
+            low.set_priority(-1).unwrap();
+            low.write(&[0; 60]).unwrap();
+            let mut buf = Vec::with_capacity(1000);
+            let lost = server
+                .write_stream_frames(&mut buf, 1000, fair)
+                .pop()
+                .unwrap();
+            assert_eq!(lost.offsets, 0..60);
+
+            if more_to_send {
+                let mut low = SendStream {
+                    id: id_low,
+                    state: &mut server,
+                    pending: &mut pending,
+                    conn_state: &state,
+                };
+                low.write(b"rest").unwrap();
+            }
+            let mut high = SendStream {
+                id: id_high,
+                state: &mut server,
+                pending: &mut pending,
+                conn_state: &state,
+            };
+            high.set_priority(1).unwrap();
+            high.write(&[0; 200]).unwrap();
+
+            server.retransmit(lost);
+            // With more to send it also keeps its place in the queue
+            assert_eq!(server.pending.len(), 2 + more_to_send as usize);
+
+            // The lost start is too long for one frame. Only its first frame goes ahead
+            let mut order = Vec::new();
+            while server.can_send_stream_data() {
+                let mut buf = Vec::with_capacity(1000);
+                let frames = server.write_stream_frames(&mut buf, 40, fair);
+                order.extend(frames.iter().map(|frame| frame.id));
+            }
+            order.dedup();
+            assert_eq!(
+                order,
+                [id_low, id_high, id_low],
+                "fair {fair}, more to send {more_to_send}"
+            );
+            assert_eq!(server.pending.len(), 0);
+        }
+    }
+
+    /// Without fairness, and with a lost start too long for one frame: it still goes first, and the interrupted stream goes on.
+    #[test]
+    fn lost_stream_start_during_an_interrupted_stream() {
+        let mut server = make(Side::Server);
+        server.set_params(&TransportParameters {
+            initial_max_streams_bidi: 3u32.into(),
+            initial_max_data: 1000u32.into(),
+            initial_max_stream_data_bidi_remote: 1000u32.into(),
+            ..TransportParameters::default()
+        });
+
+        let (mut pending, state) = (Retransmits::default(), ConnState::Established);
+        let mut streams = Streams {
+            state: &mut server,
+            conn_state: &state,
+        };
+        let id_low = streams.open(Dir::Bi).unwrap();
+        let id_high = streams.open(Dir::Bi).unwrap();
+
+        let mut low = SendStream {
+            id: id_low,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        low.set_priority(-1).unwrap();
+        low.write(&[1; 60]).unwrap();
+        let mut buf = Vec::with_capacity(1000);
+        let lost = server
+            .write_stream_frames(&mut buf, 1000, false)
+            .pop()
+            .unwrap();
+
+        let mut high = SendStream {
+            id: id_high,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        high.write(&[2; 100]).unwrap();
+        server.write_stream_frames(&mut Vec::with_capacity(1000), 40, false);
+        assert!(server.pending.next.is_some(), "high is interrupted");
+
+        server.retransmit(lost);
+        let mut sent = Vec::new();
+        while server.can_send_stream_data() {
+            let mut buf = Vec::with_capacity(1000);
+            let frames = server.write_stream_frames(&mut buf, 40, false);
+            sent.extend(frames.into_iter().map(|frame| (frame.id, frame.offsets)));
+        }
+        let order: Vec<_> = sent.iter().map(|(id, _)| *id).collect();
+        assert_eq!(sent[0].1.start, 0);
+        assert_eq!(order.first(), Some(&id_low), "the lost start");
+        assert_eq!(order[1], id_high, "the interrupted stream goes on");
+        assert_eq!(order.last(), Some(&id_low), "the rest of what was lost");
+        let resent = sent.iter().filter(|(id, _)| *id == id_low);
+        assert_eq!(
+            resent
+                .map(|(_, offsets)| offsets.end - offsets.start)
+                .sum::<u64>(),
+            60
+        );
+        assert_eq!(server.pending.len(), 0);
+    }
+
+    /// A lost start can take along all that its stream still had to send. Data written later must not queue the stream twice.
+    #[test]
+    fn lost_stream_start_queues_once() {
+        let mut server = make(Side::Server);
+        server.set_params(&TransportParameters {
+            initial_max_streams_uni: 1u32.into(),
+            initial_max_data: 1000u32.into(),
+            initial_max_stream_data_uni: 1000u32.into(),
+            ..TransportParameters::default()
+        });
+
+        let (mut pending, state) = (Retransmits::default(), ConnState::Established);
+        let id = Streams {
+            state: &mut server,
+            conn_state: &state,
+        }
+        .open(Dir::Uni)
+        .unwrap();
+        let mut write = |server: &mut StreamsState, data: &[u8]| {
+            SendStream {
+                id,
+                state: server,
+                pending: &mut pending,
+                conn_state: &state,
+            }
+            .write(data)
+            .unwrap();
+        };
+        let send = |server: &mut StreamsState| {
+            let mut buf = Vec::with_capacity(1000);
+            server.write_stream_frames(&mut buf, 40, true)
+        };
+
+        // Two frames are lost, the second one first. So the stream waits for its turn already when its start is lost
+        write(&mut server, &[0; 20]);
+        let mut first = send(&mut server);
+        write(&mut server, b"more");
+        let mut second = send(&mut server);
+        server.retransmit(second.pop().unwrap());
+        server.retransmit(first.pop().unwrap());
+
+        // Both ranges fit into the frame that goes ahead
+        let mut buf = Vec::with_capacity(1000);
+        let id_and_range = |frame: &frame::StreamMeta| (frame.id, frame.offsets.clone());
+        let ahead = server.write_stream_frames(&mut buf, 45, true);
+        assert_eq!(ahead.iter().map(id_and_range).next(), Some((id, 0..24)));
+
+        write(&mut server, b"later");
+        let rest = send(&mut server);
+        let rest: Vec<_> = rest.iter().map(id_and_range).collect();
+        assert_eq!(rest, [(id, 24..29)], "one turn, not two");
+        assert!(!server.can_send_stream_data());
     }
 
     #[test]
