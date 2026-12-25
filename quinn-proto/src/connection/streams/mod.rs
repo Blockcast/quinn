@@ -263,14 +263,12 @@ impl<'a> SendStream<'a> {
             return Err(WriteError::Blocked);
         }
 
-        let was_pending = stream.is_pending();
         let written = stream.write(source, limit)?;
         self.state.data_sent += written.bytes as u64;
         self.state.unacked_data += written.bytes as u64;
         trace!(stream = %self.id, "wrote {} bytes", written.bytes);
-        if !was_pending {
-            self.state.pending.push_pending(self.id, stream);
-        }
+        // Even if the stream was pending: while only its lost first bytes wait, it doesn't wait for its turn yet
+        self.state.pending.push_pending(self.id, stream);
         Ok(written)
     }
 
