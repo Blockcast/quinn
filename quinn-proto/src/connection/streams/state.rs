@@ -1904,8 +1904,8 @@ mod tests {
         server.retransmit(part.pop().unwrap());
 
         let frames = send(&mut server, 1000);
-        let sent: Vec<_> = frames.into_iter().map(|x| x.offsets).collect();
-        assert_eq!(sent, [0..100]);
+        let sent: Vec<_> = frames.into_iter().map(|x| (x.offsets, x.fin)).collect();
+        assert_eq!(sent, [(0..100, false)]);
         assert!(!server.can_send_stream_data());
     }
 
