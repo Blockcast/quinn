@@ -1772,6 +1772,37 @@ mod tests {
         }
     }
 
+    /// The same while only the stream's lost first bytes wait
+    #[test]
+    fn priority_changes_while_first_bytes_wait() {
+        for fair in [true, false] {
+            let (mut server, [low, mid]) = two_streams([&[(1, 4)], &[(0, 0)]]);
+            let mut first = server.write_stream_frames(&mut Vec::with_capacity(1000), 1000, fair);
+            server.retransmit(first.pop().unwrap());
+
+            let (mut pending, conn_state) = (Retransmits::default(), ConnState::Established);
+            let mut stream = SendStream {
+                id: low,
+                state: &mut server,
+                pending: &mut pending,
+                conn_state: &conn_state,
+            };
+            stream.write(&[0; 10]).unwrap();
+            stream.set_priority(-1).unwrap();
+            stream.write(&[0; 50]).unwrap();
+            stream.id = mid;
+            stream.write(&[0; 50]).unwrap();
+
+            let frames = server.write_stream_frames(&mut Vec::with_capacity(1000), 1000, fair);
+            let sent: Vec<_> = frames.into_iter().map(|x| (x.id, x.offsets)).collect();
+            assert_eq!(
+                sent,
+                [(low, 0..4), (low, 4..14), (mid, 0..50), (low, 14..64)],
+                "fair {fair}"
+            );
+        }
+    }
+
     #[test]
     fn same_stream_priority() {
         for fair in [true, false] {
