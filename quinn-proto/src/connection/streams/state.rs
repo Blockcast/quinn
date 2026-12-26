@@ -1888,6 +1888,27 @@ mod tests {
         }
     }
 
+    /// The same for a stream that was cut off and would otherwise go on next, which only happens without fairness
+    #[test]
+    fn lost_first_bytes_take_all_of_an_interrupted_stream() {
+        let (mut server, _) = two_streams([&[(0, 100)], &[(0, 0)]]);
+        let send = |server: &mut StreamsState, max_size| {
+            server.write_stream_frames(&mut Vec::with_capacity(1000), max_size, false)
+        };
+        let mut first = send(&mut server, 40);
+        let mut second = send(&mut server, 1000);
+        server.retransmit(second.pop().unwrap());
+        // Only part of the lost data fits, so the stream is cut off
+        let mut part = send(&mut server, 40);
+        server.retransmit(first.pop().unwrap());
+        server.retransmit(part.pop().unwrap());
+
+        let frames = send(&mut server, 1000);
+        let sent: Vec<_> = frames.into_iter().map(|x| x.offsets).collect();
+        assert_eq!(sent, [0..100]);
+        assert!(!server.can_send_stream_data());
+    }
+
     #[test]
     fn same_stream_priority() {
         for fair in [true, false] {
