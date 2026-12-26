@@ -611,6 +611,9 @@ impl StreamsState {
                     None if fair || !its_turn => self.pending.push_pending(id, stream),
                     None => self.pending.reinsert_pending(id, stream),
                 }
+            } else if !its_turn && !stream.is_pending() {
+                // The lost start took all there was to send, so the stream needs no turn
+                self.pending.remove_pending(id, stream);
             }
 
             let meta = frame::StreamMeta { id, offsets, fin };
@@ -693,7 +696,7 @@ impl StreamsState {
             // The first bytes say what the stream is, and a peer may wait for them before it takes the streams after it.
             // Behind data of a higher priority they could take seconds. The rest of the stream keeps its priority.
             self.pending.lost_starts.push_back(frame.id);
-        } else if !stream.is_pending() {
+        } else {
             self.pending.push_pending(frame.id, stream);
         }
         stream.fin_pending |= frame.fin;
@@ -1801,6 +1804,109 @@ mod tests {
                 "fair {fair}"
             );
         }
+    }
+
+    /// A FIN added, or more data lost, while only the stream's lost first bytes wait also keeps the priority it had
+    #[test]
+    fn priority_changes_after_a_finish_or_a_loss_while_first_bytes_wait() {
+        for fair in [true, false] {
+            for finish in [true, false] {
+                let (mut server, [low, mid]) = two_streams([&[(1, 0)], &[(0, 0)]]);
+                let (mut pending, conn_state) = (Retransmits::default(), ConnState::Established);
+                let mut stream = SendStream {
+                    id: low,
+                    state: &mut server,
+                    pending: &mut pending,
+                    conn_state: &conn_state,
+                };
+                let mut sent = Vec::new();
+                for _ in 0..3 {
+                    stream.write(&[0; 4]).unwrap();
+                    let mut buf = Vec::with_capacity(1000);
+                    sent.extend(stream.state.write_stream_frames(&mut buf, 1000, fair));
+                }
+                let last = sent.pop().unwrap();
+                stream.state.retransmit(sent.swap_remove(0));
+                let expected = if finish {
+                    stream.finish().unwrap();
+                    12..12
+                } else {
+                    stream.state.retransmit(last);
+                    8..12
+                };
+                stream.set_priority(-1).unwrap();
+                stream.id = mid;
+                stream.write(&[0; 50]).unwrap();
+
+                let frames = server.write_stream_frames(&mut Vec::with_capacity(1000), 1000, fair);
+                let sent: Vec<_> = frames.into_iter().map(|x| (x.id, x.offsets)).collect();
+                assert_eq!(
+                    sent,
+                    [(low, 0..4), (low, expected), (mid, 0..50)],
+                    "fair {fair}, finish {finish}"
+                );
+            }
+        }
+    }
+
+    /// If the frame with the lost first bytes takes all that the stream has to send, the stream needs no turn after it
+    #[test]
+    fn lost_first_bytes_take_all_that_waits() {
+        for fair in [true, false] {
+            for finish in [true, false] {
+                let (mut server, [id, _]) = two_streams([&[(0, 4)], &[(0, 0)]]);
+                let mut sent =
+                    server.write_stream_frames(&mut Vec::with_capacity(1000), 1000, fair);
+                let (mut pending, conn_state) = (Retransmits::default(), ConnState::Established);
+                let mut stream = SendStream {
+                    id,
+                    state: &mut server,
+                    pending: &mut pending,
+                    conn_state: &conn_state,
+                };
+                if !finish {
+                    stream.write(&[0; 4]).unwrap();
+                    let mut buf = Vec::with_capacity(1000);
+                    sent.extend(stream.state.write_stream_frames(&mut buf, 1000, fair));
+                }
+
+                stream.state.retransmit(sent.remove(0));
+                let expected = if finish {
+                    stream.finish().unwrap();
+                    0..4
+                } else {
+                    // Lost next to the first bytes, so one frame has room for both
+                    stream.state.retransmit(sent.remove(0));
+                    0..8
+                };
+
+                let frames = server.write_stream_frames(&mut Vec::with_capacity(1000), 1000, fair);
+                let sent: Vec<_> = frames.into_iter().map(|x| (x.offsets, x.fin)).collect();
+                assert_eq!(sent, [(expected, finish)], "fair {fair}, finish {finish}");
+                assert!(!server.can_send_stream_data());
+            }
+        }
+    }
+
+    /// The same for a stream that was cut off and would otherwise go on next, which only happens without fairness
+    #[test]
+    fn lost_first_bytes_take_all_of_an_interrupted_stream() {
+        let (mut server, _) = two_streams([&[(0, 100)], &[(0, 0)]]);
+        let send = |server: &mut StreamsState, max_size| {
+            server.write_stream_frames(&mut Vec::with_capacity(1000), max_size, false)
+        };
+        let mut first = send(&mut server, 40);
+        let mut second = send(&mut server, 1000);
+        server.retransmit(second.pop().unwrap());
+        // Only part of the lost data fits, so the stream is cut off
+        let mut part = send(&mut server, 40);
+        server.retransmit(first.pop().unwrap());
+        server.retransmit(part.pop().unwrap());
+
+        let frames = send(&mut server, 1000);
+        let sent: Vec<_> = frames.into_iter().map(|x| (x.offsets, x.fin)).collect();
+        assert_eq!(sent, [(0..100, false)]);
+        assert!(!server.can_send_stream_data());
     }
 
     #[test]
