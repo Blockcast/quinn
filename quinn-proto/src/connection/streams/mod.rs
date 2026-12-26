@@ -295,11 +295,8 @@ impl<'a> SendStream<'a> {
             .map(get_or_insert_send(max_send_data))
             .ok_or(FinishError::ClosedStream)?;
 
-        let was_pending = stream.is_pending();
         stream.finish()?;
-        if !was_pending {
-            self.state.pending.push_pending(self.id, stream);
-        }
+        self.state.pending.push_pending(self.id, stream);
 
         Ok(())
     }
@@ -442,6 +439,15 @@ impl PendingStreamsQueue {
             recency: self.recency,
             id,
         });
+    }
+
+    /// Give up the turn of a stream that has nothing left to send
+    fn remove_pending(&mut self, id: StreamId, stream: &mut Send) {
+        if stream.queued.take().is_some() {
+            stream.priority_changes.clear();
+            self.next = self.next.take().filter(|x| x.id != id);
+            self.streams.retain(|x| x.id != id);
+        }
     }
 
     /// The next stream to write, and whether it is its turn. If not, its lost first bytes go ahead of all others
