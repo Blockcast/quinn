@@ -2697,6 +2697,67 @@ fn ecn_feedback_stats_do_not_decrease_when_verification_fails() {
 }
 
 #[test]
+fn ecn_verification_failure_does_not_cause_congestion_event_on_new_path() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+
+    // Give the client a nonzero CE count to report
+    pair.congestion_experienced = true;
+    pair.server_conn_mut(server_ch).ping();
+    pair.drive_server();
+    pair.congestion_experienced = false;
+    pair.drive();
+
+    pair.server_conn_mut(server_ch).ping();
+    pair.drive_server();
+    for (_, ecn, _) in &mut pair.client.inbound {
+        *ecn = None; // bleached on the path
+    }
+    pair.drive();
+    assert!(!pair.server_conn_mut(server_ch).using_ecn());
+    let before = pair.server_conn_mut(server_ch).stats().path;
+    assert!(before.congestion_events > 0);
+
+    pair.client.addr = SocketAddr::new(
+        Ipv4Addr::new(127, 0, 0, 1).into(),
+        CLIENT_PORTS.lock().unwrap().next().unwrap(),
+    );
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive();
+    pair.server_conn_mut(server_ch).ping();
+    pair.drive();
+
+    assert_eq!(
+        pair.server_conn_mut(server_ch).remote_address(),
+        pair.client.addr
+    );
+    assert!(pair.server_conn_mut(server_ch).using_ecn());
+    assert_eq!(
+        pair.server_conn_mut(server_ch)
+            .stats()
+            .path
+            .congestion_events,
+        before.congestion_events
+    );
+
+    // Marks made on the new path are still acted on
+    pair.congestion_experienced = true;
+    pair.server_conn_mut(server_ch).ping();
+    pair.drive_server();
+    pair.congestion_experienced = false;
+    pair.drive();
+    assert_eq!(
+        pair.server_conn_mut(server_ch)
+            .stats()
+            .path
+            .congestion_events,
+        before.congestion_events + 1
+    );
+}
+
+#[test]
 fn single_ack_eliciting_packet_with_ce_bit_triggers_immediate_ack() {
     let _guard = subscribe();
     let mut pair = Pair::default_with_deterministic_pns();

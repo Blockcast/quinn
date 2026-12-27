@@ -1575,7 +1575,7 @@ impl Connection {
                 self.path.sending_ecn = false;
                 // Wipe out the existing value because it might be garbage and could interfere with
                 // future attempts to use ECN on new paths.
-                self.spaces[space].ecn_feedback = frame::EcnCounts::ZERO;
+                self.spaces[space].ecn_feedback = None;
             }
             Ok(false) => {}
             Ok(true) => {

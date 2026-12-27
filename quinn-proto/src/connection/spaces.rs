@@ -47,7 +47,8 @@ pub(super) struct PacketSpace {
     /// number. Stored per-space to simplify verification, which would otherwise have difficulty
     /// distinguishing between ECN bleaching and counts having been updated by a near-simultaneous
     /// ACK already processed in another space.
-    pub(super) ecn_feedback: frame::EcnCounts,
+    /// `None` after verification failed, until a later ACK gives a new baseline
+    pub(super) ecn_feedback: Option<frame::EcnCounts>,
     /// Highest counts ever accepted into `ecn_feedback`, for stats that must not decrease
     pub(super) ecn_feedback_peak: frame::EcnCounts,
 
@@ -87,7 +88,7 @@ impl PacketSpace {
             unacked_non_ack_eliciting_tail: 0,
             sent_packets: BTreeMap::new(),
             ecn_counters: frame::EcnCounts::ZERO,
-            ecn_feedback: frame::EcnCounts::ZERO,
+            ecn_feedback: Some(frame::EcnCounts::ZERO),
             ecn_feedback_peak: frame::EcnCounts::ZERO,
 
             crypto_stream: Assembler::new(),
@@ -179,17 +180,22 @@ impl PacketSpace {
         newly_acked: u64,
         ecn: frame::EcnCounts,
     ) -> Result<bool, &'static str> {
+        let Some(previous) = self.ecn_feedback else {
+            // These totals include marks from before the failure, so they can't signal congestion
+            self.accept_ecn(ecn);
+            return Ok(false);
+        };
         let ect0_increase = ecn
             .ect0
-            .checked_sub(self.ecn_feedback.ect0)
+            .checked_sub(previous.ect0)
             .ok_or("peer ECT(0) count regression")?;
         let ect1_increase = ecn
             .ect1
-            .checked_sub(self.ecn_feedback.ect1)
+            .checked_sub(previous.ect1)
             .ok_or("peer ECT(1) count regression")?;
         let ce_increase = ecn
             .ce
-            .checked_sub(self.ecn_feedback.ce)
+            .checked_sub(previous.ce)
             .ok_or("peer CE count regression")?;
         let total_increase = ect0_increase + ect1_increase + ce_increase;
         if total_increase < newly_acked {
@@ -202,12 +208,16 @@ impl PacketSpace {
         // the draft so that long-term drift does not occur. If =, then the only question is whether
         // to count CE packets as CE or ECT0. Recording them as CE is more consistent and keeps the
         // congestion check obvious.
-        self.ecn_feedback = ecn;
+        self.accept_ecn(ecn);
+        Ok(ce_increase != 0)
+    }
+
+    fn accept_ecn(&mut self, ecn: frame::EcnCounts) {
+        self.ecn_feedback = Some(ecn);
         let peak = &mut self.ecn_feedback_peak;
         peak.ect0 = peak.ect0.max(ecn.ect0);
         peak.ect1 = peak.ect1.max(ecn.ect1);
         peak.ce = peak.ce.max(ecn.ce);
-        Ok(ce_increase != 0)
     }
 
     /// Stop tracking sent packet `number`, and return what we knew about it
