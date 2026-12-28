@@ -3052,6 +3052,36 @@ fn ecn_bleaching_on_old_path_does_not_disable_ecn_on_new_path() {
 }
 
 #[test]
+fn ack_without_ecn_counts_for_old_path_does_not_disable_ecn_on_new_path() {
+    let _guard = subscribe();
+    let mut pair = pair_for_ecn_migration();
+    let client_ch = pair.begin_connect(client_config());
+    while pair.step() {
+        // Everything is bleached on the old path, so the client has no ECN counts to report
+        for (_, ecn, _) in &mut pair.client.inbound {
+            *ecn = None;
+        }
+    }
+    let server_ch = pair.server.assert_accept();
+    assert!(!pair.server_conn_mut(server_ch).using_ecn());
+
+    let held = hold_server_ping(&mut pair, server_ch, None);
+    migrate_client(&mut pair, client_ch, server_ch);
+
+    // The client acknowledges a packet from the old path before it gets any from the new one
+    let later = mem::replace(&mut pair.client.inbound, [held].into());
+    pair.drive_client();
+    pair.time += Duration::from_millis(25); // the default max_ack_delay
+    pair.drive_client();
+    pair.drive_server();
+    assert!(pair.server_conn_mut(server_ch).using_ecn());
+
+    pair.client.inbound.extend(later);
+    pair.drive();
+    assert!(pair.server_conn_mut(server_ch).using_ecn());
+}
+
+#[test]
 fn single_ack_eliciting_packet_with_ce_bit_triggers_immediate_ack() {
     let _guard = subscribe();
     let mut pair = Pair::default_with_deterministic_pns();

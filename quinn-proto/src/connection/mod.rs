@@ -1481,9 +1481,12 @@ impl Connection {
         }
 
         let mut ack_eliciting_acked = false;
+        let mut current_path_acked = false;
         for packet in newly_acked.elts() {
             if let Some(info) = self.spaces[space].take(packet) {
-                if info.path_generation != self.path.generation() {
+                if info.path_generation == self.path.generation() {
+                    current_path_acked = true;
+                } else {
                     // This packet says nothing about the current path, so the next ECN counts we
                     // examine, below or in a later ACK, can only set a new baseline
                     self.spaces[space].ecn_feedback = None;
@@ -1555,7 +1558,7 @@ impl Connection {
                     let sent = self.spaces[space].largest_acked_packet_sent;
                     self.process_ecn(now, space, newly_acked.len() as u64, ecn, sent);
                 }
-            } else {
+            } else if current_path_acked {
                 // We always start out sending ECN, so any ack that doesn't acknowledge it disables it.
                 debug!("ECN not acknowledged by peer");
                 self.disable_ecn();
