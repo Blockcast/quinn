@@ -1480,8 +1480,10 @@ impl Connection {
         }
 
         let mut ack_eliciting_acked = false;
+        let mut all_on_current_path = true;
         for packet in newly_acked.elts() {
             if let Some(info) = self.spaces[space].take(packet) {
+                all_on_current_path &= info.path_generation == self.path.generation();
                 if let Some(acked) = info.largest_acked {
                     // Assume ACKs for all packets below the largest acknowledged in `packet` have
                     // been received. This can cause the peer to spuriously retransmit if some of
@@ -1547,12 +1549,13 @@ impl Connection {
                 // reordering.
                 if new_largest {
                     let sent = self.spaces[space].largest_acked_packet_sent;
-                    self.process_ecn(now, space, newly_acked.len() as u64, ecn, sent);
+                    let newly_acked = newly_acked.len() as u64;
+                    self.process_ecn(now, space, newly_acked, ecn, sent, all_on_current_path);
                 }
             } else {
                 // We always start out sending ECN, so any ack that doesn't acknowledge it disables it.
                 debug!("ECN not acknowledged by peer");
-                self.path.sending_ecn = false;
+                self.disable_ecn();
             }
         }
 
@@ -1568,22 +1571,31 @@ impl Connection {
         newly_acked: u64,
         ecn: frame::EcnCounts,
         largest_sent_time: Instant,
+        all_on_current_path: bool,
     ) {
         match self.spaces[space].detect_ecn(newly_acked, ecn) {
             Err(e) => {
                 debug!("halting ECN due to verification failure: {}", e);
-                self.path.sending_ecn = false;
-                // Wipe out the existing value because it might be garbage and could interfere with
-                // future attempts to use ECN on new paths.
-                self.spaces[space].ecn_feedback = None;
+                self.disable_ecn();
             }
-            Ok(false) => {}
-            Ok(true) => {
+            // A CE mark on a packet from an old path says nothing about this one
+            Ok(true) if all_on_current_path => {
                 self.stats.path.congestion_events += 1;
                 self.path
                     .congestion
                     .on_congestion_event(now, largest_sent_time, false, 0);
             }
+            Ok(_) => {}
+        }
+    }
+
+    /// Stop using ECN on the current path
+    fn disable_ecn(&mut self) {
+        self.path.sending_ecn = false;
+        // Marks on packets already sent go unaccounted from here on, and feedback might be garbage,
+        // so no space's baseline can be compared against on a later path
+        for space in &mut self.spaces {
+            space.ecn_feedback = None;
         }
     }
 
