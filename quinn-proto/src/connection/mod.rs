@@ -1198,6 +1198,7 @@ impl Connection {
                     debug!("path validation failed");
                     if let Some((_, prev)) = self.prev_path.take() {
                         self.path = prev;
+                        self.forget_ecn_baselines();
                     }
                     self.path.challenge = None;
                     self.path.challenge_pending = false;
@@ -1480,10 +1481,13 @@ impl Connection {
         }
 
         let mut ack_eliciting_acked = false;
-        let mut all_on_current_path = true;
         for packet in newly_acked.elts() {
             if let Some(info) = self.spaces[space].take(packet) {
-                all_on_current_path &= info.path_generation == self.path.generation();
+                if info.path_generation != self.path.generation() {
+                    // This packet says nothing about the current path, so the next ECN counts we
+                    // examine, below or in a later ACK, can only set a new baseline
+                    self.spaces[space].ecn_feedback = None;
+                }
                 if let Some(acked) = info.largest_acked {
                     // Assume ACKs for all packets below the largest acknowledged in `packet` have
                     // been received. This can cause the peer to spuriously retransmit if some of
@@ -1549,8 +1553,7 @@ impl Connection {
                 // reordering.
                 if new_largest {
                     let sent = self.spaces[space].largest_acked_packet_sent;
-                    let newly_acked = newly_acked.len() as u64;
-                    self.process_ecn(now, space, newly_acked, ecn, sent, all_on_current_path);
+                    self.process_ecn(now, space, newly_acked.len() as u64, ecn, sent);
                 }
             } else {
                 // We always start out sending ECN, so any ack that doesn't acknowledge it disables it.
@@ -1571,29 +1574,34 @@ impl Connection {
         newly_acked: u64,
         ecn: frame::EcnCounts,
         largest_sent_time: Instant,
-        all_on_current_path: bool,
     ) {
         match self.spaces[space].detect_ecn(newly_acked, ecn) {
             Err(e) => {
                 debug!("halting ECN due to verification failure: {}", e);
                 self.disable_ecn();
             }
-            // A CE mark on a packet from an old path says nothing about this one
-            Ok(true) if all_on_current_path => {
+            Ok(false) => {}
+            Ok(true) => {
                 self.stats.path.congestion_events += 1;
                 self.path
                     .congestion
                     .on_congestion_event(now, largest_sent_time, false, 0);
             }
-            Ok(_) => {}
         }
     }
 
     /// Stop using ECN on the current path
     fn disable_ecn(&mut self) {
         self.path.sending_ecn = false;
-        // Marks on packets already sent go unaccounted from here on, and feedback might be garbage,
-        // so no space's baseline can be compared against on a later path
+        // Marks on packets already sent go unaccounted from here on, and feedback might be garbage
+        self.forget_ecn_baselines();
+    }
+
+    /// Have the next ECN counts in every space only set a new baseline
+    ///
+    /// Must be called whenever `self.path` changes, because an ACK that didn't raise the largest
+    /// acknowledged packet number may have left marks from the path so far unaccounted.
+    fn forget_ecn_baselines(&mut self) {
         for space in &mut self.spaces {
             space.ecn_feedback = None;
         }
@@ -3094,6 +3102,7 @@ impl Connection {
         let prev_pto = self.pto(SpaceId::Data);
 
         let mut prev = mem::replace(&mut self.path, new_path);
+        self.forget_ecn_baselines();
         // Don't clobber the original path if the previous one hasn't been validated yet
         if prev.challenge.is_none() {
             prev.challenge = Some(self.rng.random());

@@ -188,7 +188,7 @@ pub struct PathStats {
     /// ECN counters reported by the peer for packets sent on this path.
     ///
     /// Only counts that passed ECN verification are included, except that the counts which set a
-    /// new baseline after a failure are included unverified. They never decrease.
+    /// new baseline after a failure or a path change are included unverified. They never decrease.
     pub ecn_feedback: EcnStats,
     /// ECN counters observed on packets received from the peer.
     pub ecn_received: EcnStats,
