@@ -47,7 +47,8 @@ pub(super) struct PacketSpace {
     /// number. Stored per-space to simplify verification, which would otherwise have difficulty
     /// distinguishing between ECN bleaching and counts having been updated by a near-simultaneous
     /// ACK already processed in another space.
-    /// `None` after verification failed, until a later ACK gives a new baseline
+    /// `None` if the next counts can't be compared with earlier ones, because verification failed or
+    /// they cover packets from another path. They then only set a new baseline.
     pub(super) ecn_feedback: Option<frame::EcnCounts>,
     /// Highest counts ever accepted into `ecn_feedback`, for stats that must not decrease
     pub(super) ecn_feedback_peak: frame::EcnCounts,
@@ -181,7 +182,8 @@ impl PacketSpace {
         ecn: frame::EcnCounts,
     ) -> Result<bool, &'static str> {
         let Some(previous) = self.ecn_feedback else {
-            // These totals include marks from before the failure, so they can't signal congestion
+            // The increase may be due to packets that say nothing about the current path, so it
+            // can neither fail verification nor signal congestion
             self.accept_ecn(ecn);
             return Ok(false);
         };

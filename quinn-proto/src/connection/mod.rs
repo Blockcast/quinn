@@ -1198,6 +1198,7 @@ impl Connection {
                     debug!("path validation failed");
                     if let Some((_, prev)) = self.prev_path.take() {
                         self.path = prev;
+                        self.forget_ecn_baselines();
                     }
                     self.path.challenge = None;
                     self.path.challenge_pending = false;
@@ -1397,8 +1398,8 @@ impl Connection {
     /// Resets path-specific settings.
     ///
     /// This will force-reset several subsystems related to a specific network path.
-    /// Currently this is the congestion controller, round-trip estimator, and the MTU
-    /// discovery.
+    /// Currently this is the congestion controller, round-trip estimator, the MTU discovery,
+    /// and the baselines that ECN feedback is compared with.
     ///
     /// This is useful when it is known the underlying network path has changed and the old
     /// state of these subsystems is no longer valid or optimal. In this case it might be
@@ -1406,6 +1407,7 @@ impl Connection {
     /// configuration in the [`TransportConfig`].
     pub fn path_changed(&mut self, now: Instant) {
         self.path.reset(now, &self.config);
+        self.forget_ecn_baselines();
     }
 
     /// Modify the number of remotely initiated streams that may be concurrently open
@@ -1480,8 +1482,16 @@ impl Connection {
         }
 
         let mut ack_eliciting_acked = false;
+        let mut current_path_acked = false;
         for packet in newly_acked.elts() {
             if let Some(info) = self.spaces[space].take(packet) {
+                if info.path_generation == self.path.generation() {
+                    current_path_acked = true;
+                } else {
+                    // This packet says nothing about the current path, so the next ECN counts we
+                    // examine, below or in a later ACK, can only set a new baseline
+                    self.spaces[space].ecn_feedback = None;
+                }
                 if let Some(acked) = info.largest_acked {
                     // Assume ACKs for all packets below the largest acknowledged in `packet` have
                     // been received. This can cause the peer to spuriously retransmit if some of
@@ -1549,10 +1559,10 @@ impl Connection {
                     let sent = self.spaces[space].largest_acked_packet_sent;
                     self.process_ecn(now, space, newly_acked.len() as u64, ecn, sent);
                 }
-            } else {
+            } else if current_path_acked {
                 // We always start out sending ECN, so any ack that doesn't acknowledge it disables it.
                 debug!("ECN not acknowledged by peer");
-                self.path.sending_ecn = false;
+                self.disable_ecn();
             }
         }
 
@@ -1572,10 +1582,7 @@ impl Connection {
         match self.spaces[space].detect_ecn(newly_acked, ecn) {
             Err(e) => {
                 debug!("halting ECN due to verification failure: {}", e);
-                self.path.sending_ecn = false;
-                // Wipe out the existing value because it might be garbage and could interfere with
-                // future attempts to use ECN on new paths.
-                self.spaces[space].ecn_feedback = None;
+                self.disable_ecn();
             }
             Ok(false) => {}
             Ok(true) => {
@@ -1584,6 +1591,23 @@ impl Connection {
                     .congestion
                     .on_congestion_event(now, largest_sent_time, false, 0);
             }
+        }
+    }
+
+    /// Stop using ECN on the current path
+    fn disable_ecn(&mut self) {
+        self.path.sending_ecn = false;
+        // Marks on packets already sent go unaccounted from here on, and feedback might be garbage
+        self.forget_ecn_baselines();
+    }
+
+    /// Have the next ECN counts in every space only set a new baseline
+    ///
+    /// Must be called whenever `self.path` changes or is reset, because an ACK that didn't raise the
+    /// largest acknowledged packet number may have left marks from the path so far unaccounted.
+    fn forget_ecn_baselines(&mut self) {
+        for space in &mut self.spaces {
+            space.ecn_feedback = None;
         }
     }
 
@@ -3082,6 +3106,7 @@ impl Connection {
         let prev_pto = self.pto(SpaceId::Data);
 
         let mut prev = mem::replace(&mut self.path, new_path);
+        self.forget_ecn_baselines();
         // Don't clobber the original path if the previous one hasn't been validated yet
         if prev.challenge.is_none() {
             prev.challenge = Some(self.rng.random());

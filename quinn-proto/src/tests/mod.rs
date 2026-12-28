@@ -2758,6 +2758,358 @@ fn ecn_verification_failure_does_not_cause_congestion_event_on_new_path() {
 }
 
 #[test]
+fn ecn_disabled_during_handshake_does_not_cause_congestion_event_on_new_path() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let client_ch = pair.begin_connect(client_config());
+    pair.drive_client();
+    pair.server.drive_incoming(pair.time, pair.client.addr);
+    let server_ch = pair.server.assert_accept();
+
+    // Bleach the server's handshake packets so that ECN verification fails on them
+    pair.drive_server();
+    for (_, ecn, _) in &mut pair.client.inbound {
+        *ecn = None;
+    }
+    // While they're in flight, mark some 0.5-RTT data
+    pair.congestion_experienced = true;
+    pair.server_conn_mut(server_ch).ping();
+    pair.drive_server();
+    pair.congestion_experienced = false;
+    pair.drive();
+    assert!(!pair.server_conn_mut(server_ch).using_ecn());
+    let before = pair.server_conn_mut(server_ch).stats().path;
+
+    pair.client.addr = SocketAddr::new(
+        Ipv4Addr::new(127, 0, 0, 1).into(),
+        CLIENT_PORTS.lock().unwrap().next().unwrap(),
+    );
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive();
+    pair.server_conn_mut(server_ch).ping();
+    pair.drive();
+
+    assert_eq!(
+        pair.server_conn_mut(server_ch).remote_address(),
+        pair.client.addr
+    );
+    assert!(pair.server_conn_mut(server_ch).using_ecn());
+    assert_eq!(
+        pair.server_conn_mut(server_ch)
+            .stats()
+            .path
+            .congestion_events,
+        before.congestion_events
+    );
+}
+
+#[test]
+fn ecn_marks_on_old_path_do_not_cause_congestion_event_on_new_path() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+    let before = pair.server_conn_mut(server_ch).stats().path;
+
+    // Mark a packet sent on the old path, and hold it back until after the migration
+    pair.congestion_experienced = true;
+    pair.server_conn_mut(server_ch).ping();
+    pair.drive_server();
+    pair.congestion_experienced = false;
+    let held = mem::take(&mut pair.client.inbound);
+    assert!(!held.is_empty());
+
+    pair.client.addr = SocketAddr::new(
+        Ipv4Addr::new(127, 0, 0, 1).into(),
+        CLIENT_PORTS.lock().unwrap().next().unwrap(),
+    );
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive_client();
+    pair.drive_server();
+    assert_eq!(
+        pair.server_conn_mut(server_ch).remote_address(),
+        pair.client.addr
+    );
+
+    // The client now acknowledges packets from both paths together
+    for packet in held.into_iter().rev() {
+        pair.client.inbound.push_front(packet);
+    }
+    pair.drive();
+
+    assert!(pair.server_conn_mut(server_ch).using_ecn());
+    assert_eq!(
+        pair.server_conn_mut(server_ch)
+            .stats()
+            .path
+            .congestion_events,
+        before.congestion_events
+    );
+
+    // Marks made on the new path are still acted on
+    pair.congestion_experienced = true;
+    pair.server_conn_mut(server_ch).ping();
+    pair.drive_server();
+    pair.congestion_experienced = false;
+    pair.drive();
+    assert_eq!(
+        pair.server_conn_mut(server_ch)
+            .stats()
+            .path
+            .congestion_events,
+        before.congestion_events + 1
+    );
+}
+
+/// Construct a pair whose client can still receive packets from an old path after a migration,
+/// because it has no connection IDs that the server could retire
+fn pair_for_ecn_migration() -> Pair {
+    let mut transport = TransportConfig::default();
+    transport
+        .deterministic_packet_numbers(true)
+        .mtu_discovery_config(None);
+    let mut server_config = server_config();
+    server_config.transport = Arc::new(transport);
+    let server = Endpoint::new(
+        Default::default(),
+        Some(Arc::new(server_config)),
+        true,
+        None,
+    );
+    let mut client_config = EndpointConfig::default();
+    client_config.cid_generator(|| Box::new(RandomConnectionIdGenerator::new(0)));
+    let client = Endpoint::new(Arc::new(client_config), None, true, None);
+    Pair::new_from_endpoint(client, server)
+}
+
+/// Send a ping from the server, and return it marked with `ecn` instead of delivering it
+fn hold_server_ping(
+    pair: &mut Pair,
+    server_ch: ConnectionHandle,
+    ecn: Option<EcnCodepoint>,
+) -> (Instant, Option<EcnCodepoint>, BytesMut) {
+    pair.server_conn_mut(server_ch).ping();
+    pair.drive_server();
+    assert_eq!(pair.client.inbound.len(), 1);
+    let mut held = pair.client.inbound.pop_front().unwrap();
+    held.1 = ecn;
+    held
+}
+
+/// Ping the server from a new client address, and have the server migrate to it
+fn migrate_client(pair: &mut Pair, client_ch: ConnectionHandle, server_ch: ConnectionHandle) {
+    pair.client.addr = SocketAddr::new(
+        Ipv4Addr::new(127, 0, 0, 1).into(),
+        CLIENT_PORTS.lock().unwrap().next().unwrap(),
+    );
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive_client();
+    pair.drive_server();
+    assert_eq!(
+        pair.server_conn_mut(server_ch).remote_address(),
+        pair.client.addr
+    );
+}
+
+#[test]
+fn ecn_mark_on_old_path_acked_out_of_order_does_not_cause_congestion_event_on_new_path() {
+    let _guard = subscribe();
+    let mut pair = pair_for_ecn_migration();
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+    let before = pair.server_conn_mut(server_ch).stats().path;
+
+    let held = hold_server_ping(&mut pair, server_ch, Some(EcnCodepoint::Ce));
+    migrate_client(&mut pair, client_ch, server_ch);
+
+    // The client acknowledges a packet from the new path, then the earlier one from the old path
+    pair.drive_client();
+    pair.drive_server();
+    let later = mem::replace(&mut pair.client.inbound, [held].into());
+    pair.drive_client();
+    pair.drive_server();
+    pair.client.inbound.extend(later);
+
+    pair.server_conn_mut(server_ch).ping();
+    pair.drive();
+    let after = pair.server_conn_mut(server_ch).stats().path;
+    assert!(pair.server_conn_mut(server_ch).using_ecn());
+    assert_eq!(after.ecn_feedback.ce, before.ecn_feedback.ce + 1);
+    assert_eq!(after.congestion_events, before.congestion_events);
+
+    // Marks made on the new path are still acted on
+    let marked = hold_server_ping(&mut pair, server_ch, Some(EcnCodepoint::Ce));
+    pair.client.inbound.push_front(marked);
+    pair.drive();
+    let after = pair.server_conn_mut(server_ch).stats().path;
+    assert_eq!(after.congestion_events, before.congestion_events + 1);
+}
+
+#[test]
+fn ecn_mark_acked_out_of_order_before_migration_does_not_cause_congestion_event_on_new_path() {
+    let _guard = subscribe();
+    let mut pair = pair_for_ecn_migration();
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+    let before = pair.server_conn_mut(server_ch).stats().path;
+
+    // The client acknowledges two packets, the marked one last
+    let held = hold_server_ping(&mut pair, server_ch, Some(EcnCodepoint::Ce));
+    pair.server_conn_mut(server_ch).ping();
+    pair.drive_server();
+    pair.drive_client();
+    pair.drive_server();
+    pair.client.inbound.push_front(held);
+    pair.drive_client();
+    pair.drive_server();
+
+    migrate_client(&mut pair, client_ch, server_ch);
+    pair.drive();
+    let after = pair.server_conn_mut(server_ch).stats().path;
+    assert!(pair.server_conn_mut(server_ch).using_ecn());
+    assert_eq!(after.ecn_feedback.ce, before.ecn_feedback.ce + 1);
+    assert_eq!(after.congestion_events, before.congestion_events);
+}
+
+#[test]
+fn ecn_mark_acked_out_of_order_before_path_reset_does_not_cause_congestion_event_after_it() {
+    let _guard = subscribe();
+    let mut pair = pair_for_ecn_migration();
+    let (_, server_ch) = pair.connect();
+    pair.drive();
+    let before = pair.server_conn_mut(server_ch).stats().path;
+
+    // The client acknowledges two packets, the marked one last
+    let held = hold_server_ping(&mut pair, server_ch, Some(EcnCodepoint::Ce));
+    pair.server_conn_mut(server_ch).ping();
+    pair.drive_server();
+    pair.drive_client();
+    pair.drive_server();
+    pair.client.inbound.push_front(held);
+    pair.drive_client();
+    pair.drive_server();
+
+    let now = pair.time;
+    pair.server_conn_mut(server_ch).path_changed(now);
+    pair.server_conn_mut(server_ch).ping();
+    pair.drive();
+    let after = pair.server_conn_mut(server_ch).stats().path;
+    assert!(pair.server_conn_mut(server_ch).using_ecn());
+    assert_eq!(after.ecn_feedback.ce, before.ecn_feedback.ce + 1);
+    assert_eq!(after.congestion_events, before.congestion_events);
+}
+
+#[test]
+fn ecn_mark_on_abandoned_path_does_not_cause_congestion_event_on_restored_path() {
+    let _guard = subscribe();
+    let mut pair = pair_for_ecn_migration();
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+    let old_addr = pair.client.addr;
+
+    // Let the server send a few packets before it has validated the new path
+    for _ in 0..4 {
+        pair.client_datagrams(client_ch)
+            .send(vec![0; 1000].into(), true)
+            .unwrap();
+    }
+    migrate_client(&mut pair, client_ch, server_ch);
+    pair.client.inbound.clear();
+
+    // The client acknowledges two packets, the marked one last, and then sends a ping
+    let held = hold_server_ping(&mut pair, server_ch, Some(EcnCodepoint::Ce));
+    pair.server_conn_mut(server_ch).ping();
+    pair.drive_server();
+    pair.drive_client();
+    pair.client.inbound.push_front(held);
+    pair.drive_client();
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive_client();
+
+    // The server gets the ping first. The ACKs arrive from the old address, so that their
+    // PATH_RESPONSEs don't validate the new path.
+    let ping = pair.server.inbound.pop_back().unwrap();
+    let acks = mem::replace(&mut pair.server.inbound, [ping].into());
+    assert_eq!(acks.len(), 2);
+    pair.drive_server();
+    pair.client.addr = old_addr;
+    for ack in acks {
+        pair.server.inbound.push_back(ack);
+        pair.drive_server();
+    }
+    pair.client.inbound.clear();
+    assert_ne!(pair.server_conn_mut(server_ch).remote_address(), old_addr);
+
+    // Path validation times out
+    pair.time += Duration::from_secs(5);
+    pair.server_conn_mut(server_ch).ping();
+    pair.drive_server();
+    assert_eq!(pair.server_conn_mut(server_ch).remote_address(), old_addr);
+    let before = pair.server_conn_mut(server_ch).stats().path;
+
+    pair.drive();
+    let after = pair.server_conn_mut(server_ch).stats().path;
+    assert!(pair.server_conn_mut(server_ch).using_ecn());
+    assert_eq!(after.ecn_feedback.ce, before.ecn_feedback.ce + 1);
+    assert_eq!(after.congestion_events, before.congestion_events);
+}
+
+#[test]
+fn ecn_bleaching_on_old_path_does_not_disable_ecn_on_new_path() {
+    let _guard = subscribe();
+    let mut pair = pair_for_ecn_migration();
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+
+    let held = hold_server_ping(&mut pair, server_ch, None);
+    migrate_client(&mut pair, client_ch, server_ch);
+    pair.drive_client();
+    pair.drive_server();
+
+    // The client acknowledges a packet from each path together
+    assert_eq!(pair.client.inbound.len(), 1);
+    pair.client.inbound.push_back(held);
+    pair.drive();
+    assert!(pair.server_conn_mut(server_ch).using_ecn());
+
+    // Bleaching on the new path is still acted on
+    let bleached = hold_server_ping(&mut pair, server_ch, None);
+    pair.client.inbound.push_front(bleached);
+    pair.drive();
+    assert!(!pair.server_conn_mut(server_ch).using_ecn());
+}
+
+#[test]
+fn ack_without_ecn_counts_for_old_path_does_not_disable_ecn_on_new_path() {
+    let _guard = subscribe();
+    let mut pair = pair_for_ecn_migration();
+    let client_ch = pair.begin_connect(client_config());
+    while pair.step() {
+        // Everything is bleached on the old path, so the client has no ECN counts to report
+        for (_, ecn, _) in &mut pair.client.inbound {
+            *ecn = None;
+        }
+    }
+    let server_ch = pair.server.assert_accept();
+    assert!(!pair.server_conn_mut(server_ch).using_ecn());
+
+    let held = hold_server_ping(&mut pair, server_ch, None);
+    migrate_client(&mut pair, client_ch, server_ch);
+
+    // The client acknowledges a packet from the old path before it gets any from the new one
+    let later = mem::replace(&mut pair.client.inbound, [held].into());
+    pair.drive_client();
+    pair.time += Duration::from_millis(25); // the default max_ack_delay
+    pair.drive_client();
+    pair.drive_server();
+    assert!(pair.server_conn_mut(server_ch).using_ecn());
+
+    pair.client.inbound.extend(later);
+    pair.drive();
+    assert!(pair.server_conn_mut(server_ch).using_ecn());
+}
+
+#[test]
 fn single_ack_eliciting_packet_with_ce_bit_triggers_immediate_ack() {
     let _guard = subscribe();
     let mut pair = Pair::default_with_deterministic_pns();
