@@ -1398,8 +1398,8 @@ impl Connection {
     /// Resets path-specific settings.
     ///
     /// This will force-reset several subsystems related to a specific network path.
-    /// Currently this is the congestion controller, round-trip estimator, and the MTU
-    /// discovery.
+    /// Currently this is the congestion controller, round-trip estimator, the MTU discovery,
+    /// and the baselines that ECN feedback is compared with.
     ///
     /// This is useful when it is known the underlying network path has changed and the old
     /// state of these subsystems is no longer valid or optimal. In this case it might be
@@ -1407,6 +1407,7 @@ impl Connection {
     /// configuration in the [`TransportConfig`].
     pub fn path_changed(&mut self, now: Instant) {
         self.path.reset(now, &self.config);
+        self.forget_ecn_baselines();
     }
 
     /// Modify the number of remotely initiated streams that may be concurrently open
@@ -1602,8 +1603,8 @@ impl Connection {
 
     /// Have the next ECN counts in every space only set a new baseline
     ///
-    /// Must be called whenever `self.path` changes, because an ACK that didn't raise the largest
-    /// acknowledged packet number may have left marks from the path so far unaccounted.
+    /// Must be called whenever `self.path` changes or is reset, because an ACK that didn't raise the
+    /// largest acknowledged packet number may have left marks from the path so far unaccounted.
     fn forget_ecn_baselines(&mut self) {
         for space in &mut self.spaces {
             space.ecn_feedback = None;

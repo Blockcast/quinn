@@ -2972,6 +2972,34 @@ fn ecn_mark_acked_out_of_order_before_migration_does_not_cause_congestion_event_
 }
 
 #[test]
+fn ecn_mark_acked_out_of_order_before_path_reset_does_not_cause_congestion_event_after_it() {
+    let _guard = subscribe();
+    let mut pair = pair_for_ecn_migration();
+    let (_, server_ch) = pair.connect();
+    pair.drive();
+    let before = pair.server_conn_mut(server_ch).stats().path;
+
+    // The client acknowledges two packets, the marked one last
+    let held = hold_server_ping(&mut pair, server_ch, Some(EcnCodepoint::Ce));
+    pair.server_conn_mut(server_ch).ping();
+    pair.drive_server();
+    pair.drive_client();
+    pair.drive_server();
+    pair.client.inbound.push_front(held);
+    pair.drive_client();
+    pair.drive_server();
+
+    let now = pair.time;
+    pair.server_conn_mut(server_ch).path_changed(now);
+    pair.server_conn_mut(server_ch).ping();
+    pair.drive();
+    let after = pair.server_conn_mut(server_ch).stats().path;
+    assert!(pair.server_conn_mut(server_ch).using_ecn());
+    assert_eq!(after.ecn_feedback.ce, before.ecn_feedback.ce + 1);
+    assert_eq!(after.congestion_events, before.congestion_events);
+}
+
+#[test]
 fn ecn_mark_on_abandoned_path_does_not_cause_congestion_event_on_restored_path() {
     let _guard = subscribe();
     let mut pair = pair_for_ecn_migration();
